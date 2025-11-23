@@ -10,11 +10,14 @@
  *   - call that kernel from filter_frame().
  */
 
+#include <limits.h>
+
 #include "libavutil/opt.h"
 #include "libavutil/pixdesc.h"
 #include "libavutil/hwcontext.h"
 #include "libavutil/hwcontext_cuda_internal.h"
 #include "libavutil/cuda_check.h"
+#include "libavutil/buffer.h"
 
 #include "avfilter.h"
 #include "filters.h"
@@ -48,14 +51,27 @@ AVFILTER_DEFINE_CLASS(fused_cscscale_cuda);
 /* For now we just copy basic properties from input to output. */
 static int fused_cscscale_cuda_config_props(AVFilterLink *outlink)
 {
-    AVFilterContext *ctx   = outlink->src;
+    AVFilterContext *ctx    = outlink->src;
     AVFilterLink    *inlink = ctx->inputs[0];
+
+    FilterLink *inl  = ff_filter_link(inlink);
+    FilterLink *outl = ff_filter_link(outlink);
 
     outlink->w  = inlink->w;
     outlink->h  = inlink->h;
-    outlink->time_base            = inlink->time_base;
-    outlink->sample_aspect_ratio  = inlink->sample_aspect_ratio;
-    outlink->frame_rate           = inlink->frame_rate;
+
+    // Keep timing/aspect consistent with input
+    outlink->time_base           = inlink->time_base;
+    outlink->sample_aspect_ratio = inlink->sample_aspect_ratio;
+
+    // Pass the input hardware frame context to the output link
+    av_buffer_unref(&outl->hw_frames_ctx);
+    outl->hw_frames_ctx = av_buffer_ref(inl->hw_frames_ctx);
+    if (!outl->hw_frames_ctx)
+        return AVERROR(ENOMEM);
+
+    // NOTE: AVFilterLink no longer exposes frame_rate in this version,
+    // so we do not touch it here.
 
     return 0;
 }
@@ -63,7 +79,7 @@ static int fused_cscscale_cuda_config_props(AVFilterLink *outlink)
 /* Skeleton: simply forward the incoming CUDA frame. */
 static int fused_cscscale_cuda_filter_frame(AVFilterLink *inlink, AVFrame *frame)
 {
-    AVFilterContext *ctx    = inlink->dst;
+    AVFilterContext *ctx     = inlink->dst;
     AVFilterLink    *outlink = ctx->outputs[0];
 
     // Later we will:
@@ -76,11 +92,10 @@ static int fused_cscscale_cuda_filter_frame(AVFilterLink *inlink, AVFrame *frame
 
 static const AVFilterPad fused_cscscale_cuda_inputs[] = {
     {
-        .name          = "default",
-        .type          = AVMEDIA_TYPE_VIDEO,
-        .filter_frame  = fused_cscscale_cuda_filter_frame,
+        .name         = "default",
+        .type         = AVMEDIA_TYPE_VIDEO,
+        .filter_frame = fused_cscscale_cuda_filter_frame,
     },
-    { NULL }
 };
 
 static const AVFilterPad fused_cscscale_cuda_outputs[] = {
@@ -89,7 +104,6 @@ static const AVFilterPad fused_cscscale_cuda_outputs[] = {
         .type         = AVMEDIA_TYPE_VIDEO,
         .config_props = fused_cscscale_cuda_config_props,
     },
-    { NULL }
 };
 
 const AVFilter ff_vf_fused_cscscale_cuda = {
