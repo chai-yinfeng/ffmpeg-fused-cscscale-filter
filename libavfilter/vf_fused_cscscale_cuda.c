@@ -18,6 +18,7 @@
 #include "libavutil/hwcontext_cuda_internal.h"
 #include "libavutil/cuda_check.h"
 #include "libavutil/buffer.h"
+#include "cuda/load_helper.h"
 
 #include "avfilter.h"
 #include "filters.h"
@@ -26,10 +27,19 @@
 typedef struct FusedCSCScaleCUDAContext {
     const AVClass *class;
 
+    // CUDA / HW context
+    AVCUDADeviceContext *hwctx;
+    CUmodule             cu_module;
+    CUfunction           cu_func;
+    CUstream             cu_stream;
+
     // For future use: logical output size, sw format, etc.
     int out_w;
     int out_h;
     enum AVPixelFormat sw_format;
+
+    // HW frames context we allocate from (currently just reuses input's)
+    AVBufferRef *frames_ctx;
 } FusedCSCScaleCUDAContext;
 
 #define OFFSET(x) offsetof(FusedCSCScaleCUDAContext, x)
@@ -48,15 +58,94 @@ static const AVOption fused_cscscale_cuda_options[] = {
 
 AVFILTER_DEFINE_CLASS(fused_cscscale_cuda);
 
+#define CHECK_CU(x) FF_CUDA_CHECK_DL(ctx, s->hwctx->internal->cuda_dl, x)
+
+/* PTX blob for this filter */
+extern const unsigned char ff_vf_fused_cscscale_cuda_ptx_data[];
+extern const unsigned int  ff_vf_fused_cscscale_cuda_ptx_len;
+
+/* Load PTX and resolve the kernel symbol. */
+static av_cold int fused_cscscale_cuda_load_functions(AVFilterContext *ctx)
+{
+    // Load ctx
+    FusedCSCScaleCUDAContext *s = ctx->priv;
+    CudaFunctions *cu;
+    CUcontext dummy, cuda_ctx; // dummy for congest push/pop context
+    int ret;
+
+    // Check CUDA device availbility
+    if (!s->hwctx) {
+        av_log(ctx, AV_LOG_ERROR, "No CUDA device context available.\n");
+        return AVERROR(EINVAL);
+    }
+
+    cu        = s->hwctx->internal->cuda_dl; // Load CUDA APIs
+    cuda_ctx  = s->hwctx->cuda_ctx;
+
+    ret = CHECK_CU(cu->cuCtxPushCurrent(cuda_ctx));
+    if (ret < 0)
+        return ret;
+
+    // Load PTX module for this filter
+    ret = ff_cuda_load_module(ctx, s->hwctx, &s->cu_module,
+                              ff_vf_fused_cscscale_cuda_ptx_data,
+                              ff_vf_fused_cscscale_cuda_ptx_len);
+    if (ret < 0) {
+        av_log(ctx, AV_LOG_ERROR, "Failed to load fused_cscscale CUDA module.\n");
+        goto fail;
+    }
+
+    /*  Replace last argument with proper kernel name:
+        For passthrough kernel:  fused_cscscale_passthrough_kernel
+        For actual kernel:       fused_cscscale_kernel */
+    ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func,
+                                           s->cu_module,
+                                           "fused_cscscale_kernel"));
+    if (ret < 0) {
+        av_log(ctx, AV_LOG_ERROR,
+               "Failed to find fused_cscscale_passthrough_kernel in CUDA module.\n");
+        ret = AVERROR(ENOSYS);
+        goto fail;
+    }
+
+fail:
+    CHECK_CU(cu->cuCtxPopCurrent(&dummy));
+    return ret;
+}
+
 /* For now we just copy basic properties from input to output. */
 static int fused_cscscale_cuda_config_props(AVFilterLink *outlink)
 {
     AVFilterContext *ctx    = outlink->src;
     AVFilterLink    *inlink = ctx->inputs[0];
+    FusedCSCScaleCUDAContext *s = ctx->priv;
 
     FilterLink *inl  = ff_filter_link(inlink);
     FilterLink *outl = ff_filter_link(outlink);
 
+    AVHWFramesContext   *in_frames_ctx;
+    AVCUDADeviceContext *device_hwctx;
+    int ret;
+
+    if (!inl->hw_frames_ctx) {
+        av_log(ctx, AV_LOG_ERROR, "Input link has no hw_frames_ctx; CUDA filter requires it.\n");
+        return AVERROR(EINVAL);
+    }
+
+    in_frames_ctx = (AVHWFramesContext *)inl->hw_frames_ctx->data;
+
+    if (in_frames_ctx->format != AV_PIX_FMT_CUDA) {
+        av_log(ctx, AV_LOG_ERROR,
+               "fused_cscscale_cuda expects AV_PIX_FMT_CUDA frames, got %s.\n",
+               av_get_pix_fmt_name(in_frames_ctx->format));
+        return AVERROR(EINVAL);
+    }
+
+    device_hwctx = in_frames_ctx->device_ctx->hwctx;
+    s->hwctx     = device_hwctx;
+    s->cu_stream = s->hwctx->stream;
+
+    // For now we keep same resolution; later you can use out_w/out_h if non-zero.
     outlink->w  = inlink->w;
     outlink->h  = inlink->h;
 
@@ -64,30 +153,132 @@ static int fused_cscscale_cuda_config_props(AVFilterLink *outlink)
     outlink->time_base           = inlink->time_base;
     outlink->sample_aspect_ratio = inlink->sample_aspect_ratio;
 
-    // Pass the input hardware frame context to the output link
+    // Reuse input hw_frames_ctx as our allocation source
     av_buffer_unref(&outl->hw_frames_ctx);
     outl->hw_frames_ctx = av_buffer_ref(inl->hw_frames_ctx);
     if (!outl->hw_frames_ctx)
         return AVERROR(ENOMEM);
 
-    // NOTE: AVFilterLink no longer exposes frame_rate in this version,
-    // so we do not touch it here.
+    av_buffer_unref(&s->frames_ctx);
+    s->frames_ctx = av_buffer_ref(inl->hw_frames_ctx);
+    if (!s->frames_ctx)
+        return AVERROR(ENOMEM);
+
+    // Load PTX and resolve kernel
+    ret = fused_cscscale_cuda_load_functions(ctx);
+    if (ret < 0)
+        return ret;
+
+    av_log(ctx, AV_LOG_VERBOSE,
+           "fused_cscscale_cuda: w:%d h:%d (CUDA hwframes, passthrough kernel)\n",
+           outlink->w, outlink->h);
 
     return 0;
 }
 
 /* Skeleton: simply forward the incoming CUDA frame. */
-static int fused_cscscale_cuda_filter_frame(AVFilterLink *inlink, AVFrame *frame)
+static int fused_cscscale_cuda_filter_frame(AVFilterLink *inlink, AVFrame *in)
 {
-    AVFilterContext *ctx     = inlink->dst;
-    AVFilterLink    *outlink = ctx->outputs[0];
+    AVFilterContext              *ctx = inlink->dst;
+    FusedCSCScaleCUDAContext       *s = ctx->priv;
+    AVFilterLink             *outlink = ctx->outputs[0];
+    AVFrame                      *out = NULL;
+    CudaFunctions                 *cu;
+    CUcontext                   dummy;
+    CUdeviceptr      src_dev, dst_dev;
+    int                           ret = 0;
 
-    // Later we will:
-    //   - inspect frame->data / frame->hw_frames_ctx,
-    //   - launch our fused CUDA kernel,
-    //   - produce a new output frame.
-    // For now: pass-through.
-    return ff_filter_frame(outlink, frame);
+    int width      = in->width;
+    int height     = in->height;
+    int src_pitch  = in->linesize[0];
+    int dst_pitch;
+
+    if (!s->hwctx || !s->cu_func) {
+        // If CUDA is not set up, just pass through.
+        return ff_filter_frame(outlink, in);
+    }
+
+    cu = s->hwctx->internal->cuda_dl;
+
+    out = av_frame_alloc();
+    if (!out) {
+        ret = AVERROR(ENOMEM);
+        goto fail;
+    }
+
+    // Allocate a new CUDA frame from hwframes_ctx (same format/size as input)
+    ret = av_hwframe_get_buffer(s->frames_ctx, out, 0);
+    if (ret < 0) {
+        av_log(ctx, AV_LOG_ERROR, "Failed to allocate output CUDA frame: %d\n", ret);
+        goto fail;
+    }
+
+    out->width  = in->width;
+    out->height = in->height;
+    dst_pitch  = out->linesize[0];
+
+    // For now we operate only on plane 0 as a simple test
+    src_dev = (CUdeviceptr)in->data[0];
+    dst_dev = (CUdeviceptr)out->data[0];
+
+    void *args[] = {
+        &src_dev,
+        &dst_dev,
+        &width,
+        &height,
+        &src_pitch,
+        &dst_pitch
+    };
+
+    ret = CHECK_CU(cu->cuCtxPushCurrent(s->hwctx->cuda_ctx));
+    if (ret < 0)
+        goto fail;
+
+    // Simple grid/block config, same as scale_cuda style
+    int block_w = 32;
+    int block_h = 16;
+    int grid_w  = (width  + block_w - 1) / block_w;
+    int grid_h  = (height + block_h - 1) / block_h;
+
+    ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func,
+                                      grid_w, grid_h, 1,
+                                      block_w, block_h, 1,
+                                      0, s->cu_stream,
+                                      args, NULL));
+
+    CHECK_CU(cu->cuCtxPopCurrent(&dummy));
+    if (ret < 0)
+        goto fail;
+
+    // Copy frame side data/metadata
+    ret = av_frame_copy_props(out, in);
+    if (ret < 0)
+        goto fail;
+
+    av_frame_free(&in);
+    return ff_filter_frame(outlink, out);
+
+    fail:
+        av_frame_free(&in);
+        av_frame_free(&out);
+        return ret;
+}
+
+static av_cold void fused_cscscale_cuda_uninit(AVFilterContext *ctx)
+{
+    FusedCSCScaleCUDAContext *s = ctx->priv;
+
+    if (s->hwctx && s->cu_module) {
+        CudaFunctions *cu = s->hwctx->internal->cuda_dl;
+        CUcontext dummy;
+
+        CHECK_CU(cu->cuCtxPushCurrent(s->hwctx->cuda_ctx));
+        CHECK_CU(cu->cuModuleUnload(s->cu_module));
+        s->cu_module = NULL;
+        CHECK_CU(cu->cuCtxPopCurrent(&dummy));
+    }
+
+    av_buffer_unref(&s->frames_ctx);
 }
 
 static const AVFilterPad fused_cscscale_cuda_inputs[] = {
