@@ -80,6 +80,14 @@ __device__ inline float3 yuv_to_rgb_bt709(float Y, float U, float V)
     return out;
 }
 
+__device__ float sampleY_bilinear(const uint8_t* yplane, int pitch,
+                                  float sx, float sy, int src_w, int src_h);
+
+__device__ float2 sampleUV_bilinear(const uint8_t* uvplane, int pitch,
+                                    float sx, float sy,
+                                    int uv_w, int uv_h);
+
+
 extern "C"
 __global__ void fused_cscscale_kernel(
     cudaTextureObject_t texY,
@@ -116,8 +124,96 @@ __global__ void fused_cscscale_kernel(
     row[x*3 + 2] = (uint8_t)(rgb.z * 255.0f);
 }
 
+// NV12 scaling kernel
 extern "C"
-__global__ void fused_scaleonly_kernel(
+__global__ void nv12_scaleonly_kernel(
+    const uint8_t *srcY,
+    const uint8_t *srcUV,
+    uint8_t       *dstY,
+    uint8_t       *dstUV,
+    int src_w, int src_h,
+    int dst_w, int dst_h,
+    int src_pitchY,
+    int src_pitchUV,
+    int dst_pitchY,
+    int dst_pitchUV
+)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+
+    // Y plane scaling
+    if (x < dst_w && y < dst_h)
+    {
+        float sx = (x + 0.5f) * src_w / dst_w;
+        float sy = (y + 0.5f) * src_h / dst_h;
+
+        int x0 = floorf(sx);
+        int y0 = floorf(sy);
+        int x1 = min(x0+1, src_w-1);
+        int y1 = min(y0+1, src_h-1);
+
+        float fx = sx - x0;
+        float fy = sy - y0;
+
+        float p00 = srcY[y0 * src_pitchY + x0];
+        float p10 = srcY[y0 * src_pitchY + x1];
+        float p01 = srcY[y1 * src_pitchY + x0];
+        float p11 = srcY[y1 * src_pitchY + x1];
+
+        float outY = (1-fx)*(1-fy)*p00 + (fx) *(1-fy)*p10 + (1-fx)*(fy)*p01 + (fx) *(fy)*p11;
+
+        dstY[y * dst_pitchY + x] = (uint8_t)(outY);
+    }
+
+    // UV plane scaling (1/2)
+    int uv_w = dst_w / 2;
+    int uv_h = dst_h / 2;
+
+    int ux = x;
+    int uy = y;
+
+    if (ux < uv_w && uy < uv_h)
+    {
+        float sx = (ux + 0.5f) * (src_w/2) / uv_w;
+        float sy = (uy + 0.5f) * (src_h/2) / uv_h;
+
+        int x0 = floorf(sx);
+        int y0 = floorf(sy);
+        int x1 = min(x0+1, (src_w/2)-1);
+        int y1 = min(y0+1, (src_h/2)-1);
+
+        float fx = sx - x0;
+        float fy = sy - y0;
+
+        // UV are interleaved: [U,V,U,V,...]
+        int idx00 = y0 * src_pitchUV + x0 * 2;
+        int idx10 = y0 * src_pitchUV + x1 * 2;
+        int idx01 = y1 * src_pitchUV + x0 * 2;
+        int idx11 = y1 * src_pitchUV + x1 * 2;
+
+        float U00 = srcUV[idx00 + 0];
+        float V00 = srcUV[idx00 + 1];
+        float U10 = srcUV[idx10 + 0];
+        float V10 = srcUV[idx10 + 1];
+        float U01 = srcUV[idx01 + 0];
+        float V01 = srcUV[idx01 + 1];
+        float U11 = srcUV[idx11 + 0];
+        float V11 = srcUV[idx11 + 1];
+
+        float outU = (1-fx)*(1-fy)*U00 + (fx) *(1-fy)*U10 + (1-fx)*(fy)*U01 + (fx) *(fy)*U11;
+
+        float outV = (1-fx)*(1-fy)*V00 + (fx) *(1-fy)*V10 + (1-fx)*(fy)*V01 + (fx) *(fy)*V11;
+
+        int out_idx = uy * dst_pitchUV + ux*2;
+        dstUV[out_idx + 0] = (uint8_t)(outU);
+        dstUV[out_idx + 1] = (uint8_t)(outV);
+    }
+}
+
+// Single channel scaling kernel
+extern "C"
+__global__ void onech_scaleonly_kernel(
     const unsigned char *src,
     unsigned char       *dst,
     int src_w, int src_h,
@@ -153,7 +249,7 @@ __global__ void fused_scaleonly_kernel(
     dst[y * dst_pitch + x] = (unsigned char)out;
 }
 
-
+// Passthrough kernel (no CSC, no scaling)
 extern "C"
 __global__ void fused_cscscale_passthrough_kernel(
     const unsigned char *src,

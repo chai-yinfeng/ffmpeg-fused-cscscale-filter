@@ -103,10 +103,10 @@ static av_cold int fused_cscscale_cuda_load_functions(AVFilterContext *ctx)
         For actual kernel:       fused_cscscale_kernel */
     ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func,
                                            s->cu_module,
-                                           "fused_scaleonly_kernel"));
+                                           "nv12_scaleonly_kernel"));
     if (ret < 0) {
         av_log(ctx, AV_LOG_ERROR,
-               "Failed to find fused_scaleonly_kernel in CUDA module.\n");
+               "Failed to find onech_scaleonly_kernel in CUDA module.\n");
         ret = AVERROR(ENOSYS);
         goto fail;
     }
@@ -224,10 +224,41 @@ static int fused_cscscale_cuda_filter_frame(AVFilterLink *inlink, AVFrame *in)
     out->height = dst_h;
     dst_pitch  = out->linesize[0];
 
+    // Get YUV pointers and pitches
+    CUdeviceptr srcY  = (CUdeviceptr)in->data[0];
+    CUdeviceptr srcUV = (CUdeviceptr)in->data[1];
+
+    CUdeviceptr dstY  = (CUdeviceptr)out->data[0];
+    CUdeviceptr dstUV = (CUdeviceptr)out->data[1];
+
+    int src_pitchY  = in->linesize[0];
+    int src_pitchUV = in->linesize[1];
+
+    int dst_pitchY  = out->linesize[0];
+    int dst_pitchUV = out->linesize[1];
+
+    // Args for nv12_scaleonly_kernel
+    void *args[] = {
+        &srcY,
+        &srcUV,
+        &dstY,
+        &dstUV,
+        &width,      // src_w
+        &height,     // src_h
+        &s->out_w,   // dst_w  (or width if you want same size)
+        &s->out_h,   // dst_h
+        &src_pitchY,
+        &src_pitchUV,
+        &dst_pitchY,
+        &dst_pitchUV
+    };
+
+    /*
     // For now we operate only on plane 0 as a simple test
     src_dev = (CUdeviceptr)in->data[0];
     dst_dev = (CUdeviceptr)out->data[0];
 
+    // Arguments for testing single-channel scaling kernel
     void *args[] = {
         &src_dev,
         &dst_dev,
@@ -238,7 +269,7 @@ static int fused_cscscale_cuda_filter_frame(AVFilterLink *inlink, AVFrame *in)
         &src_pitch,
         &dst_pitch
     };
-
+    */
 
     ret = CHECK_CU(cu->cuCtxPushCurrent(s->hwctx->cuda_ctx));
     if (ret < 0)
