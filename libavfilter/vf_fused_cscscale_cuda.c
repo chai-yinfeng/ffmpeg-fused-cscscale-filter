@@ -5,6 +5,8 @@
  * it accepts CUDA frames and forwards them unchanged.
  * This is only for bring-up and build / registration testing.
  *
+ * What we have done so far:
+ *   - added a CUDA kernel for only scaling
  * Later we will:
  *   - add a CUDA kernel (in .cu) for fused CSC + scaling,
  *   - call that kernel from filter_frame().
@@ -97,13 +99,14 @@ static av_cold int fused_cscscale_cuda_load_functions(AVFilterContext *ctx)
 
     /*  Replace last argument with proper kernel name:
         For passthrough kernel:  fused_cscscale_passthrough_kernel
+        For only scaling kernel:  fused_scaleonly_kernel
         For actual kernel:       fused_cscscale_kernel */
     ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func,
                                            s->cu_module,
-                                           "fused_cscscale_kernel"));
+                                           "fused_scaleonly_kernel"));
     if (ret < 0) {
         av_log(ctx, AV_LOG_ERROR,
-               "Failed to find fused_cscscale_passthrough_kernel in CUDA module.\n");
+               "Failed to find fused_scaleonly_kernel in CUDA module.\n");
         ret = AVERROR(ENOSYS);
         goto fail;
     }
@@ -145,9 +148,11 @@ static int fused_cscscale_cuda_config_props(AVFilterLink *outlink)
     s->hwctx     = device_hwctx;
     s->cu_stream = s->hwctx->stream;
 
-    // For now we keep same resolution; later you can use out_w/out_h if non-zero.
-    outlink->w  = inlink->w;
-    outlink->h  = inlink->h;
+    int ow = s->out_w > 0 ? s->out_w : inlink->w;
+    int oh = s->out_h > 0 ? s->out_h : inlink->h;
+
+    outlink->w = ow;
+    outlink->h = oh;
 
     // Keep timing/aspect consistent with input
     outlink->time_base           = inlink->time_base;
@@ -190,6 +195,8 @@ static int fused_cscscale_cuda_filter_frame(AVFilterLink *inlink, AVFrame *in)
 
     int width      = in->width;
     int height     = in->height;
+    int dst_w      = s->out_w > 0 ? s->out_w : width;
+    int dst_h      = s->out_h > 0 ? s->out_h : height;
     int src_pitch  = in->linesize[0];
     int dst_pitch;
 
@@ -213,8 +220,8 @@ static int fused_cscscale_cuda_filter_frame(AVFilterLink *inlink, AVFrame *in)
         goto fail;
     }
 
-    out->width  = in->width;
-    out->height = in->height;
+    out->width  = dst_w;
+    out->height = dst_h;
     dst_pitch  = out->linesize[0];
 
     // For now we operate only on plane 0 as a simple test
@@ -226,19 +233,22 @@ static int fused_cscscale_cuda_filter_frame(AVFilterLink *inlink, AVFrame *in)
         &dst_dev,
         &width,
         &height,
+        &dst_w,
+        &dst_h,
         &src_pitch,
         &dst_pitch
     };
+
 
     ret = CHECK_CU(cu->cuCtxPushCurrent(s->hwctx->cuda_ctx));
     if (ret < 0)
         goto fail;
 
-    // Simple grid/block config, same as scale_cuda style
     int block_w = 32;
     int block_h = 16;
-    int grid_w  = (width  + block_w - 1) / block_w;
-    int grid_h  = (height + block_h - 1) / block_h;
+    int grid_w  = (dst_w + block_w - 1) / block_w;
+    int grid_h  = (dst_h + block_h - 1) / block_h;
+
 
     ret = CHECK_CU(cu->cuLaunchKernel(s->cu_func,
                                       grid_w, grid_h, 1,

@@ -1,11 +1,14 @@
 // libavfilter/vf_fused_cscscale_cuda.cu
 //
 // Skeleton CUDA kernel for fused CSC + scale.
-// Currently unused: it only demonstrates how to build PTX and link it.
 
 extern "C" {
 #include <stdint.h>
+#include <cuda_runtime.h>
 }
+
+typedef unsigned char  uchar;
+typedef unsigned short ushort;
 
 // Bit-depth conversion
 static const __device__ ushort mask_10bit = 0xFFC0;
@@ -45,7 +48,6 @@ __device__ inline T texBilinear(cudaTextureObject_t tex, float x, float y) {
 }
 
 // Unified YUV420/NV12 sampling
-
 // Fetch Y from full-res plane
 __device__ inline float loadY(cudaTextureObject_t texY, float sx, float sy) {
     return texBilinear<float>(texY, sx, sy);
@@ -64,10 +66,10 @@ __device__ inline float2 loadUV(cudaTextureObject_t texUV,
     return uv;
 }
 
-// YUV → RGB matrix
+// YUV2RGB matrix
 __device__ inline float3 yuv_to_rgb_bt709(float Y, float U, float V)
 {
-    // Y, U, V assumed normalized (0~1 or centered)
+    // Y, U, V assumed normalized
     float3 out;
 
     // BT.709 standard matrix:
@@ -82,7 +84,7 @@ extern "C"
 __global__ void fused_cscscale_kernel(
     cudaTextureObject_t texY,
     cudaTextureObject_t texUV,
-    uint8_t *dst,               // output RGB
+    uint8_t *dst,
     int src_w, int src_h,
     int dst_w, int dst_h,
     int dst_pitch)
@@ -113,6 +115,44 @@ __global__ void fused_cscscale_kernel(
     row[x*3 + 1] = (uint8_t)(rgb.y * 255.0f);
     row[x*3 + 2] = (uint8_t)(rgb.z * 255.0f);
 }
+
+extern "C"
+__global__ void fused_scaleonly_kernel(
+    const unsigned char *src,
+    unsigned char       *dst,
+    int src_w, int src_h,
+    int dst_w, int dst_h,
+    int src_pitch,
+    int dst_pitch)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+
+    if (x >= dst_w || y >= dst_h)
+        return;
+
+    // input coordinates
+    float sx = (x + 0.5f) * src_w / dst_w;
+    float sy = (y + 0.5f) * src_h / dst_h;
+
+    int x0 = floorf(sx);
+    int y0 = floorf(sy);
+    int x1 = min(x0 + 1, src_w - 1);
+    int y1 = min(y0 + 1, src_h - 1);
+
+    float fx = sx - x0;
+    float fy = sy - y0;
+
+    float p00 = src[y0 * src_pitch + x0];
+    float p10 = src[y0 * src_pitch + x1];
+    float p01 = src[y1 * src_pitch + x0];
+    float p11 = src[y1 * src_pitch + x1];
+
+    float out = (1-fx)*(1-fy)*p00 +(fx)*(1-fy)*p10 +(1-fx)*(fy)*p01 + (fx)*(fy)*p11;
+
+    dst[y * dst_pitch + x] = (unsigned char)out;
+}
+
 
 extern "C"
 __global__ void fused_cscscale_passthrough_kernel(
