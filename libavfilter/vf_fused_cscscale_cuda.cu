@@ -87,6 +87,17 @@ __device__ float2 sampleUV_bilinear(const uint8_t* uvplane, int pitch,
                                     float sx, float sy,
                                     int uv_w, int uv_h);
 
+__device__ inline float cubic_weight(float x)
+{
+    x = fabsf(x);
+    if (x <= 1.0f)
+        return (1.5f*x - 2.5f)*x*x + 1.0f;
+    else if (x < 2.0f)
+        return ((-0.5f*x + 2.5f)*x - 4.0f)*x + 2.0f;
+    else
+        return 0.0f;
+}
+
 
 extern "C"
 __global__ void fused_cscscale_kernel(
@@ -124,9 +135,95 @@ __global__ void fused_cscscale_kernel(
     row[x*3 + 2] = (uint8_t)(rgb.z * 255.0f);
 }
 
-// NV12 scaling kernel
 extern "C"
-__global__ void nv12_scaleonly_kernel(
+__global__ void nv12_bicubic_kernel(
+    const uint8_t *srcY,
+    const uint8_t *srcUV,
+    uint8_t *dstY,
+    uint8_t *dstUV,
+    int src_w, int src_h,
+    int dst_w, int dst_h,
+    int src_pitchY,
+    int src_pitchUV,
+    int dst_pitchY,
+    int dst_pitchUV
+)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= dst_w || y >= dst_h) return;
+
+    float gx = (x + 0.5f) * (float)src_w / dst_w - 0.5f;
+    float gy = (y + 0.5f) * (float)src_h / dst_h - 0.5f;
+
+    int ix = floorf(gx);
+    int iy = floorf(gy);
+
+    float dx = gx - ix;
+    float dy = gy - iy;
+
+    float w_x[4], w_y[4];
+    for (int i = 0; i < 4; i++) {
+        w_x[i] = cubic_weight((i - 1) - dx);
+        w_y[i] = cubic_weight((i - 1) - dy);
+    }
+
+    // Y plane
+    float sumY = 0.0f;
+    for (int m = 0; m < 4; m++)
+    for (int n = 0; n < 4; n++) {
+        int sx = min(max(ix + n - 1, 0), src_w - 1);
+        int sy = min(max(iy + m - 1, 0), src_h - 1);
+        sumY += srcY[sy * src_pitchY + sx] * w_x[n] * w_y[m];
+    }
+    dstY[y * dst_pitchY + x] = (uint8_t)max(0.0f, min(255.0f, sumY));
+
+    // UV plane (1/2)
+    int uv_w = dst_w / 2;
+    int uv_h = dst_h / 2;
+
+    int ux = x / 2;
+    int uy = y / 2;
+    if (ux >= uv_w || uy >= uv_h) return;
+
+    float gxUV = (ux + 0.5f) * ((float)src_w/2) / uv_w - 0.5f;
+    float gyUV = (uy + 0.5f) * ((float)src_h/2) / uv_h - 0.5f;
+
+    int ixUV = floorf(gxUV);
+    int iyUV = floorf(gyUV);
+
+    float dxUV = gxUV - ixUV;
+    float dyUV = gyUV - iyUV;
+
+    float w_x_uv[4], w_y_uv[4];
+    for (int i=0;i<4;i++){
+        w_x_uv[i] = cubic_weight((i - 1) - dxUV);
+        w_y_uv[i] = cubic_weight((i - 1) - dyUV);
+    }
+
+    float sumU = 0.0f, sumV = 0.0f;
+    for (int m = 0; m < 4; m++)
+    for (int n = 0; n < 4; n++) {
+        int sx = min(max(ixUV + n - 1, 0), (src_w/2) - 1);
+        int sy = min(max(iyUV + m - 1, 0), (src_h/2) - 1);
+
+        int idx = sy * src_pitchUV + sx*2;
+        float U = srcUV[idx + 0];
+        float V = srcUV[idx + 1];
+
+        float w = w_x_uv[n]*w_y_uv[m];
+        sumU += U * w;
+        sumV += V * w;
+    }
+
+    int out_idx = uy * dst_pitchUV + ux*2;
+    dstUV[out_idx + 0] = (uint8_t)max(0.0f, min(255.0f, sumU));
+    dstUV[out_idx + 1] = (uint8_t)max(0.0f, min(255.0f, sumV));
+}
+
+// NV12 scaling linear kernel
+extern "C"
+__global__ void nv12_linear_kernel(
     const uint8_t *srcY,
     const uint8_t *srcUV,
     uint8_t       *dstY,

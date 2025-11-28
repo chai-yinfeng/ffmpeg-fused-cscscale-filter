@@ -103,7 +103,7 @@ static av_cold int fused_cscscale_cuda_load_functions(AVFilterContext *ctx)
         For actual kernel:       fused_cscscale_kernel */
     ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func,
                                            s->cu_module,
-                                           "nv12_scaleonly_kernel"));
+                                           "nv12_bicubic_kernel"));
     if (ret < 0) {
         av_log(ctx, AV_LOG_ERROR,
                "Failed to find onech_scaleonly_kernel in CUDA module.\n");
