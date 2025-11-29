@@ -99,11 +99,14 @@ static av_cold int fused_cscscale_cuda_load_functions(AVFilterContext *ctx)
 
     /*  Replace last argument with proper kernel name:
         For passthrough kernel:  fused_cscscale_passthrough_kernel
-        For only scaling kernel:  fused_scaleonly_kernel
+        For single channel scaling kernel:  onech_scaleonly_kernel
+        For only linear scaling kernel:  nv12_linear_kernel
+        For only Bicubic kernel:  nv12_bicubic_kernel
+        For only lanczos scaling kernel:  nv12_lanczos_kernel
         For actual kernel:       fused_cscscale_kernel */
     ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func,
                                            s->cu_module,
-                                           "nv12_bicubic_kernel"));
+                                           "nv12_linear_kernel"));
     if (ret < 0) {
         av_log(ctx, AV_LOG_ERROR,
                "Failed to find onech_scaleonly_kernel in CUDA module.\n");
@@ -236,8 +239,8 @@ static int fused_cscscale_cuda_filter_frame(AVFilterLink *inlink, AVFrame *in)
 
     int dst_pitchY  = out->linesize[0];
     int dst_pitchUV = out->linesize[1];
-
-    // Args for nv12_scaleonly_kernel
+    
+    // Args for testing scaling only
     void *args[] = {
         &srcY,
         &srcUV,
