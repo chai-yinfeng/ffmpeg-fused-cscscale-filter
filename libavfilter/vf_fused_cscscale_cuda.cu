@@ -354,19 +354,6 @@ __global__ void fused_cscscale_kernel(
     row[x*4 + 2] = (uint8_t)(rgb.z * 255.0f);
     row[x*4 + 3] = 255;
     
-    /* To debug: transfer it back to yuv */
-    uint8_t *base = dstRGB + pitchRGB * dst_h;
-
-    // Write Y
-    uint8_t *dstY = base + y * dst_w;
-    dstY[x] = (uint8_t)(Y);
-
-    // Write UV (1 sample per 2x2 block)
-    if ((x % 2 == 0) && (y % 2 == 0)) {
-        uint8_t *dstUV = base + dst_h * dst_w + (y/2) * dst_w + x;
-        dstUV[0] = (uint8_t)(U);
-        dstUV[1] = (uint8_t)(V);
-    }
 }
 
 

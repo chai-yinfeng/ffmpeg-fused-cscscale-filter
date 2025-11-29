@@ -106,7 +106,7 @@ static av_cold int fused_cscscale_cuda_load_functions(AVFilterContext *ctx)
         For actual kernel:       fused_cscscale_kernel */
     ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func,
                                            s->cu_module,
-                                           "nv12_linear_kernel"));
+                                           "fused_cscscale_kernel"));
     if (ret < 0) {
         av_log(ctx, AV_LOG_ERROR,
                "Failed to find onech_scaleonly_kernel in CUDA module.\n");
@@ -156,21 +156,37 @@ static int fused_cscscale_cuda_config_props(AVFilterLink *outlink)
 
     outlink->w = ow;
     outlink->h = oh;
+    outlink->format = AV_PIX_FMT_CUDA;
+    s->sw_format    = AV_PIX_FMT_RGBA;   // fused kernel outputs RGBA
+
 
     // Keep timing/aspect consistent with input
     outlink->time_base           = inlink->time_base;
     outlink->sample_aspect_ratio = inlink->sample_aspect_ratio;
 
-    // Reuse input hw_frames_ctx as our allocation source
+    // Create a new CUDA hwframe context for RGBA output
+    AVHWFramesContext *out_frames_ctx;
+
     av_buffer_unref(&outl->hw_frames_ctx);
-    outl->hw_frames_ctx = av_buffer_ref(inl->hw_frames_ctx);
+    outl->hw_frames_ctx = av_hwframe_ctx_alloc(in_frames_ctx->device_ref);
     if (!outl->hw_frames_ctx)
         return AVERROR(ENOMEM);
 
+    out_frames_ctx = (AVHWFramesContext*)outl->hw_frames_ctx->data;
+    out_frames_ctx->format    = AV_PIX_FMT_CUDA;
+    out_frames_ctx->sw_format = AV_PIX_FMT_RGBA;  // fused kernel writes RGBA
+    out_frames_ctx->width     = ow;
+    out_frames_ctx->height    = oh;
+
+    ret = av_hwframe_ctx_init(outl->hw_frames_ctx);
+    if (ret < 0) {
+        av_log(ctx, AV_LOG_ERROR, "Failed to init output CUDA hwframe\n");
+        return ret;
+    }
+
+    // Save
     av_buffer_unref(&s->frames_ctx);
-    s->frames_ctx = av_buffer_ref(inl->hw_frames_ctx);
-    if (!s->frames_ctx)
-        return AVERROR(ENOMEM);
+    s->frames_ctx = av_buffer_ref(outl->hw_frames_ctx);
 
     // Load PTX and resolve kernel
     ret = fused_cscscale_cuda_load_functions(ctx);
@@ -231,48 +247,27 @@ static int fused_cscscale_cuda_filter_frame(AVFilterLink *inlink, AVFrame *in)
     CUdeviceptr srcY  = (CUdeviceptr)in->data[0];
     CUdeviceptr srcUV = (CUdeviceptr)in->data[1];
 
-    CUdeviceptr dstY  = (CUdeviceptr)out->data[0];
-    CUdeviceptr dstUV = (CUdeviceptr)out->data[1];
+    CUdeviceptr dstRGB = (CUdeviceptr)out->data[0];
+    int pitchRGB       = out->linesize[0];
 
     int src_pitchY  = in->linesize[0];
     int src_pitchUV = in->linesize[1];
-
-    int dst_pitchY  = out->linesize[0];
-    int dst_pitchUV = out->linesize[1];
     
-    // Args for testing scaling only
+    int interp_mode = 1;
+
     void *args[] = {
         &srcY,
         &srcUV,
-        &dstY,
-        &dstUV,
-        &width,      // src_w
-        &height,     // src_h
-        &s->out_w,   // dst_w  (or width if you want same size)
-        &s->out_h,   // dst_h
+        &dstRGB,
+        &width, 
+        &height,
+        &dst_w, 
+        &dst_h,
         &src_pitchY,
         &src_pitchUV,
-        &dst_pitchY,
-        &dst_pitchUV
+        &pitchRGB, 
+        &interp_mode
     };
-
-    /*
-    // For now we operate only on plane 0 as a simple test
-    src_dev = (CUdeviceptr)in->data[0];
-    dst_dev = (CUdeviceptr)out->data[0];
-
-    // Arguments for testing single-channel scaling kernel
-    void *args[] = {
-        &src_dev,
-        &dst_dev,
-        &width,
-        &height,
-        &dst_w,
-        &dst_h,
-        &src_pitch,
-        &dst_pitch
-    };
-    */
 
     ret = CHECK_CU(cu->cuCtxPushCurrent(s->hwctx->cuda_ctx));
     if (ret < 0)
