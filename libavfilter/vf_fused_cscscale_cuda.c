@@ -35,10 +35,14 @@ typedef struct FusedCSCScaleCUDAContext {
     CUfunction           cu_func;
     CUstream             cu_stream;
 
-    // For future use: logical output size, sw format, etc.
     int out_w;
     int out_h;
     enum AVPixelFormat sw_format;
+    int interp_mode;     // 0 bilinear, 1 bicubic, 2 lanczos
+    int tonemap_mode;    // 0 none, 1 reinhard
+    int matrix_mode;     // 0 auto, 1 bt709, 2 bt2020
+    int trc_mode;        // 0 auto, 1 bt709, 2 pq, 3 hlg
+
 
     // HW frames context we allocate from (currently just reuses input's)
     AVBufferRef *frames_ctx;
@@ -55,6 +59,15 @@ static const AVOption fused_cscscale_cuda_options[] = {
     { "format", "Output SW pixel format (unused in skeleton)",
       OFFSET(sw_format), AV_OPT_TYPE_PIXEL_FMT, { .i64 = AV_PIX_FMT_NONE },
       INT_MIN, INT_MAX, FLAGS },
+        { "interp", "Interpolation mode (0=bilinear,1=bicubic,2=lanczos)",
+      OFFSET(interp_mode), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 2, FLAGS },
+    { "tonemap", "Tone mapping (0=none, 1=reinhard)",
+      OFFSET(tonemap_mode), AV_OPT_TYPE_INT, { .i64 = 1 }, 0, 1, FLAGS },
+    { "matrix", "Color matrix override (0=auto,1=bt709,2=bt2020)",
+      OFFSET(matrix_mode), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 2, FLAGS },
+    { "trc", "Transfer curve override (0=auto,1=bt709,2=pq,3=hlg)",
+      OFFSET(trc_mode), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 3, FLAGS },
+
     { NULL }
 };
 
@@ -140,6 +153,7 @@ static int fused_cscscale_cuda_config_props(AVFilterLink *outlink)
 
     in_frames_ctx = (AVHWFramesContext *)inl->hw_frames_ctx->data;
 
+    
     if (in_frames_ctx->format != AV_PIX_FMT_CUDA) {
         av_log(ctx, AV_LOG_ERROR,
                "fused_cscscale_cuda expects AV_PIX_FMT_CUDA frames, got %s.\n",
@@ -254,15 +268,26 @@ static int fused_cscscale_cuda_filter_frame(AVFilterLink *inlink, AVFrame *in)
 
     int src_pitchY  = in->linesize[0];
     int src_pitchUV = in->linesize[1];
-    
-    int interp_mode = 1;
-    int transfer_curve = in->color_trc;
-    int matrix_mode;
-    if (in->color_primaries == AVCOL_PRI_BT2020)
-        matrix_mode = 2;   // Use BT.2020 matrix
-    else
-        matrix_mode = 1;   // Default: BT.709
-    
+   
+    // Interpolation mode from user
+    int interp_mode = s->interp_mode;
+
+    // Determine transfer curve
+    int transfer_curve = s->trc_mode;
+    if (transfer_curve == 0)    // auto
+        transfer_curve = in->color_trc;
+
+    // Determine color matrix
+    int matrix_mode = s->matrix_mode;
+    if (matrix_mode == 0) {
+        if (in->color_primaries == AVCOL_PRI_BT2020)
+            matrix_mode = 2;
+        else
+            matrix_mode = 1;
+    }
+    // Tone mapping selection
+    int tonemap_mode = s->tonemap_mode;
+
     void *args[] = {
         &srcY,
         &srcUV,
@@ -274,9 +299,10 @@ static int fused_cscscale_cuda_filter_frame(AVFilterLink *inlink, AVFrame *in)
         &src_pitchY,
         &src_pitchUV,
         &pitchRGB, 
-        &transfer_curve,
         &interp_mode,
-        &matrix_mode
+        &transfer_curve,
+        &matrix_mode,
+        &tonemap_mode
     };
 
     ret = CHECK_CU(cu->cuCtxPushCurrent(s->hwctx->cuda_ctx));

@@ -361,9 +361,10 @@ __global__ void fused_cscscale_kernel(
     int pitchY,
     int pitchUV,
     int pitchRGB,
-    int transfer_curve,
     int interp_mode=0,    // 0:bilinear(default), 1:bicubic, 2:lanczos
-    int matrix_mode=1     // 1:BT.709(default), 2:BT.2020
+    int transfer_curve=0,     // 0:auto
+    int matrix_mode=1,     // 1:BT.709(default), 2:BT.2020
+    int tonemap_mode=0     // 0:none(default), 1:reinhard
 )
 {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
@@ -440,9 +441,11 @@ __global__ void fused_cscscale_kernel(
     }
 
     // Tone map for HDR → SDR
-    rgb.x = tone_map_reinhard(rgb.x);
-    rgb.y = tone_map_reinhard(rgb.y);
-    rgb.z = tone_map_reinhard(rgb.z);
+    if (tonemap_mode == 1) {
+        rgb.x = tone_map_reinhard(rgb.x);
+        rgb.y = tone_map_reinhard(rgb.y);
+        rgb.z = tone_map_reinhard(rgb.z);
+    }
 
     // clamp (avoid overflow)
     rgb.x = fminf(fmaxf(rgb.x, 0.0f), 1.0f);
