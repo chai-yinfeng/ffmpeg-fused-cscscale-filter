@@ -6,6 +6,23 @@ extern "C" {
 #include <stdint.h>
 #include <cuda_runtime.h>
 }
+#define TRC_BT709          1
+#define TRC_UNSPECIFIED    2
+#define TRC_GAMMA22        4
+#define TRC_GAMMA28        5
+#define TRC_SMPTE170M      6
+#define TRC_SMPTE240M      7
+#define TRC_LINEAR         8
+#define TRC_LOG            9
+#define TRC_LOG_SQRT       10
+#define TRC_IEC61966_2_4   11
+#define TRC_BT1361_ECG     12
+#define TRC_IEC61966_2_1   13
+#define TRC_BT2020_10      14
+#define TRC_BT2020_12      15
+#define TRC_SMPTEST2084    16   // PQ (HDR10)
+#define TRC_ARIB_STD_B67   18   // HLG
+
 
 typedef unsigned char  uchar;
 typedef unsigned short ushort;
@@ -47,6 +64,48 @@ __device__ inline T texBilinear(cudaTextureObject_t tex, float x, float y) {
     );
 }
 
+// PQ EOTF（for HDR10/ST2084）
+__device__ inline float EOTF_PQ(float N)
+{
+    // ST2084 constants
+    const float m1 = 0.1593017578125f;   // 2610 / 16384
+    const float m2 = 78.84375f;          // 2523 / 32
+    const float c1 = 0.8359375f;         // 3424 / 4096
+    const float c2 = 18.8515625f;        // 2413 / 128
+    const float c3 = 18.6875f;           // 2392 / 128
+
+    float Np = powf(N, 1.0f / m2);
+    float L = powf( fmaxf(Np - c1, 0.0f) / (c2 - c3 * Np), 1.0f / m1 );
+    return L;  // in cd/m2 (nits), normalized 0-10,000 nit scale
+}
+
+// HLG EOTF (for BT.2100 HLG)
+__device__ inline float EOTF_HLG(float V)
+{
+    const float a = 0.17883277f;
+    const float b = 1.0f - 4.0f * a;       // 0.284668
+    const float c = 0.5f - a * logf(4.0f * a);
+
+    if (V <= 0.5f)
+        return (V * V) / 3.0f;
+    else
+        return (expf((V - c) / a) + b) / 12.0f;
+}
+
+// EOTF (for BT.709)
+__device__ inline float EOTF_BT709(float V)
+{
+    // approximate gamma 2.22
+    return powf(V, 2.22f);
+}
+
+// Reinhard tone mapping
+__device__ inline float tone_map_reinhard(float x)
+{
+    return x / (1.0f + x);
+}
+
+
 // Unified YUV420/NV12 sampling
 // Fetch Y from full-res plane
 __device__ inline float loadY(cudaTextureObject_t texY, float sx, float sy) {
@@ -66,7 +125,19 @@ __device__ inline float2 loadUV(cudaTextureObject_t texUV,
     return uv;
 }
 
-// YUV2RGB matrix
+// bt2020
+__device__ inline float3 yuv_to_rgb_bt2020(float Y, float U, float V)
+{
+    float3 out;
+
+    out.x = 1.1689f * (Y - 0.0625f) + 1.6839f * (V - 0.5f);
+    out.y = 1.1689f * (Y - 0.0625f) - 0.1870f * (U - 0.5f) - 0.6523f * (V - 0.5f);
+    out.z = 1.1689f * (Y - 0.0625f) + 2.1480f * (U - 0.5f);
+
+    return out;
+}
+
+// bt709
 __device__ inline float3 yuv_to_rgb_bt709(float Y, float U, float V)
 {
     // Y, U, V assumed normalized
@@ -290,7 +361,9 @@ __global__ void fused_cscscale_kernel(
     int pitchY,
     int pitchUV,
     int pitchRGB,
-    int interp_mode=0     // 0:bilinear(default), 1:bicubic, 2:lanczos
+    int transfer_curve,
+    int interp_mode=0,    // 0:bilinear(default), 1:bicubic, 2:lanczos
+    int matrix_mode=1     // 1:BT.709(default), 2:BT.2020
 )
 {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
@@ -317,9 +390,9 @@ __global__ void fused_cscscale_kernel(
         Y = sampleY_lanczos(srcY, pitchY, sx, sy, src_w, src_h);
     }
 
-    // UV sampling
-    float sxc = sx * 0.5f;
-    float syc = sy * 0.5f;
+    // Chroma siting correction (H.264/HEVC standard)
+    float sxc = (sx - 0.5f) * 0.5f + 0.5f;
+    float syc = (sy - 0.5f) * 0.5f + 0.5f;
     float2 UV;
 
     if (interp_mode == 0) {
@@ -340,7 +413,36 @@ __global__ void fused_cscscale_kernel(
     float Uf = U * (1.0f / 255.0f);
     float Vf = V * (1.0f / 255.0f);
 
-    float3 rgb = yuv_to_rgb_bt709(Yf, Uf, Vf);
+    float3 rgb;
+
+    if (matrix_mode == 2) {         // BT.2020
+        rgb = yuv_to_rgb_bt2020(Yf, Uf, Vf);
+    } else {                        // BT.709
+        rgb = yuv_to_rgb_bt709(Yf, Uf, Vf);
+    }
+
+    // Apply EOTF
+    if (transfer_curve == TRC_SMPTEST2084) {         // PQ EOTF
+        rgb.x = EOTF_PQ(rgb.x);
+        rgb.y = EOTF_PQ(rgb.y);
+        rgb.z = EOTF_PQ(rgb.z);
+    }
+    else if (transfer_curve == TRC_ARIB_STD_B67) {   // HLG EOTF
+        rgb.x = EOTF_HLG(rgb.x);
+        rgb.y = EOTF_HLG(rgb.y);
+        rgb.z = EOTF_HLG(rgb.z);
+    }
+    else if (transfer_curve == TRC_BT709) {
+        // SDR BT709 → gamma decode optional
+        rgb.x = EOTF_BT709(rgb.x);
+        rgb.y = EOTF_BT709(rgb.y);
+        rgb.z = EOTF_BT709(rgb.z);
+    }
+
+    // Tone map for HDR → SDR
+    rgb.x = tone_map_reinhard(rgb.x);
+    rgb.y = tone_map_reinhard(rgb.y);
+    rgb.z = tone_map_reinhard(rgb.z);
 
     // clamp (avoid overflow)
     rgb.x = fminf(fmaxf(rgb.x, 0.0f), 1.0f);

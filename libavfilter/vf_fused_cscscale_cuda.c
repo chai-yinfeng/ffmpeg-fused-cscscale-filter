@@ -218,6 +218,8 @@ static int fused_cscscale_cuda_filter_frame(AVFilterLink *inlink, AVFrame *in)
     int dst_h      = s->out_h > 0 ? s->out_h : height;
     int src_pitch  = in->linesize[0];
     int dst_pitch;
+    int prim       = in->color_primaries;
+
 
     if (!s->hwctx || !s->cu_func) {
         // If CUDA is not set up, just pass through.
@@ -254,7 +256,13 @@ static int fused_cscscale_cuda_filter_frame(AVFilterLink *inlink, AVFrame *in)
     int src_pitchUV = in->linesize[1];
     
     int interp_mode = 1;
-
+    int transfer_curve = in->color_trc;
+    int matrix_mode;
+    if (in->color_primaries == AVCOL_PRI_BT2020)
+        matrix_mode = 2;   // Use BT.2020 matrix
+    else
+        matrix_mode = 1;   // Default: BT.709
+    
     void *args[] = {
         &srcY,
         &srcUV,
@@ -266,7 +274,9 @@ static int fused_cscscale_cuda_filter_frame(AVFilterLink *inlink, AVFrame *in)
         &src_pitchY,
         &src_pitchUV,
         &pitchRGB, 
-        &interp_mode
+        &transfer_curve,
+        &interp_mode,
+        &matrix_mode
     };
 
     ret = CHECK_CU(cu->cuCtxPushCurrent(s->hwctx->cuda_ctx));
