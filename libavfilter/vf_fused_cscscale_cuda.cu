@@ -364,7 +364,7 @@ __global__ void fused_cscscale_kernel(
     int interp_mode,     // 0:bilinear(default), 1:bicubic, 2:lanczos
     int transfer_curve,  // AVColorTransferCharacteristic
     int matrix_mode,     // 1:BT.709(default), 2:BT.2020
-    int tonemap_mode     // 0:none(default), 1:reinhard
+    int tonemap_mode     // 0:none, 1:reinhard(default)
 )
 {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
