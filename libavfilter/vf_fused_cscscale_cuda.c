@@ -26,6 +26,31 @@
 #include "filters.h"
 #include "video.h"
 
+typedef enum {
+    INTERP_BILINEAR = 0,
+    INTERP_BICUBIC,
+    INTERP_LANCZOS,
+} InterpMode;
+
+typedef enum {
+    TONEMAP_NONE = 0,
+    TONEMAP_REINHARD,
+} TonemapMode;
+
+typedef enum {
+    MATRIX_AUTO = 0,
+    MATRIX_BT709,
+    MATRIX_BT2020,
+} MatrixMode;
+
+typedef enum {
+    TRC_AUTO = 0,
+    TRC_BT709,
+    TRC_PQ,
+    TRC_HLG,
+} TrcMode;
+
+
 typedef struct FusedCSCScaleCUDAContext {
     const AVClass *class;
 
@@ -52,21 +77,58 @@ typedef struct FusedCSCScaleCUDAContext {
 #define FLAGS (AV_OPT_FLAG_FILTERING_PARAM | AV_OPT_FLAG_VIDEO_PARAM)
 
 static const AVOption fused_cscscale_cuda_options[] = {
-    { "out_w", "Output video width (unused in skeleton)",
+    { "out_w", "Output video width",
       OFFSET(out_w), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, INT_MAX, FLAGS },
-    { "out_h", "Output video height (unused in skeleton)",
+    { "out_h", "Output video height",
       OFFSET(out_h), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, INT_MAX, FLAGS },
-    { "format", "Output SW pixel format (unused in skeleton)",
+    
+    { "format", "Output SW pixel format",
       OFFSET(sw_format), AV_OPT_TYPE_PIXEL_FMT, { .i64 = AV_PIX_FMT_NONE },
       INT_MIN, INT_MAX, FLAGS },
-        { "interp", "Interpolation mode (0=bilinear,1=bicubic,2=lanczos)",
-      OFFSET(interp_mode), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 2, FLAGS },
-    { "tonemap", "Tone mapping (0=none, 1=reinhard)",
-      OFFSET(tonemap_mode), AV_OPT_TYPE_INT, { .i64 = 1 }, 0, 1, FLAGS },
-    { "matrix", "Color matrix override (0=auto,1=bt709,2=bt2020)",
-      OFFSET(matrix_mode), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 2, FLAGS },
-    { "trc", "Transfer curve override (0=auto,1=bt709,2=pq,3=hlg)",
-      OFFSET(trc_mode), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 3, FLAGS },
+
+    /* interpolation mode: bilinear / bicubic / lanczos */
+    { "interp", "Interpolation mode",
+      OFFSET(interp_mode), AV_OPT_TYPE_INT,
+      { .i64 = INTERP_BILINEAR }, 0, 2, FLAGS, "interp" },
+        { "bilinear", "bilinear interpolation",
+          0, AV_OPT_TYPE_CONST, { .i64 = INTERP_BILINEAR }, 0, 0, FLAGS, "interp" },
+        { "bicubic",  "bicubic interpolation",
+          0, AV_OPT_TYPE_CONST, { .i64 = INTERP_BICUBIC },  0, 0, FLAGS, "interp" },
+        { "lanczos",  "Lanczos interpolation",
+          0, AV_OPT_TYPE_CONST, { .i64 = INTERP_LANCZOS },  0, 0, FLAGS, "interp" },
+
+    /* tone mapping: none / reinhard */
+    { "tonemap", "Tone mapping operator",
+      OFFSET(tonemap_mode), AV_OPT_TYPE_INT,
+      { .i64 = TONEMAP_REINHARD }, 0, 1, FLAGS, "tonemap" },
+        { "none",     "no tone mapping",
+          0, AV_OPT_TYPE_CONST, { .i64 = TONEMAP_NONE },     0, 0, FLAGS, "tonemap" },
+        { "reinhard", "Reinhard global tone mapping",
+          0, AV_OPT_TYPE_CONST, { .i64 = TONEMAP_REINHARD }, 0, 0, FLAGS, "tonemap" },
+
+    /* color matrix override: auto / bt709 / bt2020 */
+    { "matrix", "Color matrix override",
+      OFFSET(matrix_mode), AV_OPT_TYPE_INT,
+      { .i64 = MATRIX_AUTO }, 0, 2, FLAGS, "matrix" },
+        { "auto",   "use input color primaries",
+          0, AV_OPT_TYPE_CONST, { .i64 = MATRIX_AUTO },   0, 0, FLAGS, "matrix" },
+        { "bt709",  "BT.709 YUV<->RGB matrix",
+          0, AV_OPT_TYPE_CONST, { .i64 = MATRIX_BT709 },  0, 0, FLAGS, "matrix" },
+        { "bt2020","BT.2020 YUV<->RGB matrix",
+          0, AV_OPT_TYPE_CONST, { .i64 = MATRIX_BT2020 }, 0, 0, FLAGS, "matrix" },
+
+    /* transfer curve override: auto / bt709 / pq / hlg */
+    { "trc", "Transfer curve override",
+      OFFSET(trc_mode), AV_OPT_TYPE_INT,
+      { .i64 = TRC_AUTO }, 0, 3, FLAGS, "trc" },
+        { "auto",  "use frame color_trc",
+          0, AV_OPT_TYPE_CONST, { .i64 = TRC_AUTO },  0, 0, FLAGS, "trc" },
+        { "bt709", "BT.709 gamma curve",
+          0, AV_OPT_TYPE_CONST, { .i64 = TRC_BT709 }, 0, 0, FLAGS, "trc" },
+        { "pq",    "PQ (SMPTE ST 2084) transfer",
+          0, AV_OPT_TYPE_CONST, { .i64 = TRC_PQ },    0, 0, FLAGS, "trc" },
+        { "hlg",   "HLG (ARIB B-67) transfer",
+          0, AV_OPT_TYPE_CONST, { .i64 = TRC_HLG },   0, 0, FLAGS, "trc" },
 
     { NULL }
 };
@@ -274,16 +336,32 @@ static int fused_cscscale_cuda_filter_frame(AVFilterLink *inlink, AVFrame *in)
 
     // Determine transfer curve
     int transfer_curve = s->trc_mode;
-    if (transfer_curve == 0)    // auto
+    if (transfer_curve == TRC_AUTO) {
         transfer_curve = in->color_trc;
+    } else {
+        switch (s->trc_mode) {
+        case TRC_BT709:
+            transfer_curve = AVCOL_TRC_BT709;
+            break;
+        case TRC_PQ:
+            transfer_curve = AVCOL_TRC_SMPTEST2084; // PQ
+            break;
+        case TRC_HLG:
+            transfer_curve = AVCOL_TRC_ARIB_STD_B67; // HLG
+            break;
+        default:
+            transfer_curve = AVCOL_TRC_UNSPECIFIED;
+            break;
+        }
+    }   
 
     // Determine color matrix
     int matrix_mode = s->matrix_mode;
-    if (matrix_mode == 0) {
+    if (matrix_mode == MATRIX_AUTO) {
         if (in->color_primaries == AVCOL_PRI_BT2020)
-            matrix_mode = 2;
+            matrix_mode = MATRIX_BT2020;
         else
-            matrix_mode = 1;
+            matrix_mode = MATRIX_BT709;
     }
     // Tone mapping selection
     int tonemap_mode = s->tonemap_mode;
