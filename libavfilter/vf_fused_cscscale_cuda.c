@@ -73,6 +73,63 @@ typedef struct FusedCSCScaleCUDAContext {
     AVBufferRef *frames_ctx;
 } FusedCSCScaleCUDAContext;
 
+/* logging helper functions */
+static const char *interp_name(int mode)
+{
+    switch (mode) {
+    case INTERP_BILINEAR:
+        return "bilinear";
+    case INTERP_BICUBIC:
+        return "bicubic";
+    case INTERP_LANCZOS:
+        return "lanczos";
+    default:
+        return "unknown";
+    }
+}
+
+static const char *tonemap_name(int mode)
+{
+    switch (mode) {
+    case TONEMAP_NONE:
+        return "none";
+    case TONEMAP_REINHARD:
+        return "reinhard";
+    default:
+        return "unknown";
+    }
+}
+
+static const char *matrix_name(int mode)
+{
+    switch (mode) {
+    case MATRIX_AUTO:
+        return "auto";
+    case MATRIX_BT709:
+        return "bt709";
+    case MATRIX_BT2020:
+        return "bt2020";
+    default:
+        return "unknown";
+    }
+}
+
+static const char *trc_name(int mode)
+{
+    switch (mode) {
+    case TRC_AUTO:
+        return "auto";
+    case TRC_BT709:
+        return "bt709";
+    case TRC_PQ:
+        return "pq";
+    case TRC_HLG:
+        return "hlg";
+    default:
+        return "unknown";
+    }
+}
+
 #define OFFSET(x) offsetof(FusedCSCScaleCUDAContext, x)
 #define FLAGS (AV_OPT_FLAG_FILTERING_PARAM | AV_OPT_FLAG_VIDEO_PARAM)
 
@@ -184,7 +241,7 @@ static av_cold int fused_cscscale_cuda_load_functions(AVFilterContext *ctx)
                                            "fused_cscscale_kernel"));
     if (ret < 0) {
         av_log(ctx, AV_LOG_ERROR,
-               "Failed to find onech_scaleonly_kernel in CUDA module.\n");
+               "Failed to find fused_cscscale_kernel in CUDA module.\n");
         ret = AVERROR(ENOSYS);
         goto fail;
     }
@@ -269,9 +326,14 @@ static int fused_cscscale_cuda_config_props(AVFilterLink *outlink)
     if (ret < 0)
         return ret;
 
-    av_log(ctx, AV_LOG_VERBOSE,
-           "fused_cscscale_cuda: w:%d h:%d (CUDA hwframes, passthrough kernel)\n",
-           outlink->w, outlink->h);
+    av_log(ctx, AV_LOG_INFO,
+       "fused_cscscale_cuda config: out_w=%d out_h=%d "
+       "interp=%s tonemap=%s matrix=%s trc=%s\n",
+       ow, oh,
+       interp_name(s->interp_mode),
+       tonemap_name(s->tonemap_mode),
+       matrix_name(s->matrix_mode),
+       trc_name(s->trc_mode));
 
     return 0;
 }
@@ -407,6 +469,45 @@ static int fused_cscscale_cuda_filter_frame(AVFilterLink *inlink, AVFrame *in)
     ret = av_frame_copy_props(out, in);
     if (ret < 0)
         goto fail;
+
+    // According to config, modify metadata
+    if (s->matrix_mode != MATRIX_AUTO) {
+        switch (s->matrix_mode) {
+        case MATRIX_BT709:
+            out->color_primaries = AVCOL_PRI_BT709;
+            out->colorspace      = AVCOL_SPC_BT709;
+            break;
+        case MATRIX_BT2020:
+            out->color_primaries = AVCOL_PRI_BT2020;
+            out->colorspace      = AVCOL_SPC_BT2020_NCL;
+            break;
+        }
+    } else {
+        if (in->color_primaries == AVCOL_PRI_BT2020) {
+            out->color_primaries = AVCOL_PRI_BT2020;
+            out->colorspace      = AVCOL_SPC_BT2020_NCL;
+        } else {
+            out->color_primaries = AVCOL_PRI_BT709;
+            out->colorspace      = AVCOL_SPC_BT709;
+        }
+    }
+
+    if (s->trc_mode != TRC_AUTO) {
+        switch (s->trc_mode) {
+        case TRC_BT709:
+            out->color_trc = AVCOL_TRC_BT709;
+            break;
+        case TRC_PQ:
+            out->color_trc = AVCOL_TRC_SMPTEST2084;
+            break;
+        case TRC_HLG:
+            out->color_trc = AVCOL_TRC_ARIB_STD_B67;
+            break;
+        }
+    } else {
+        // Use in->color_trc as transfer_curve
+        // Do nothing
+    }
 
     av_frame_free(&in);
     return ff_filter_frame(outlink, out);
